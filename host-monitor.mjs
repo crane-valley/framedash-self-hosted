@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { readFile, statfs } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readdir, readFile, stat, statfs } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseEnv, promisify } from "node:util";
 import { createCompose, parseContainers } from "./backup.mjs";
@@ -43,9 +43,43 @@ export function maintenanceActive(maintenance, maintenanceMinutes, now) {
 	return now.getTime() - Date.parse(maintenance.startedAt) < maintenanceMinutes * 60_000;
 }
 
-export function headroomRatio({ free, total }) {
-	const used = total - free;
-	return used > 0 ? free / (used * 1.2) : 10;
+export function headroomRatio({ free, total, inProgress = 0 }) {
+	const used = total - free - inProgress;
+	return used > 0 ? (free + inProgress) / (used * 1.2) : 10;
+}
+
+const backupCopy =
+	/^framedash-backup-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z-[0-9a-f]{8}(?:\.partial)?$/;
+
+async function directoryBytes(path) {
+	let bytes = 0;
+	for (const name of await readdir(path).catch(() => []))
+		bytes += (await stat(join(path, name)).catch(() => null))?.size ?? 0;
+	return bytes;
+}
+
+// Tonight's copy stays on the data disk through verify and upload, and counting it put a disk sized
+// as DEPLOY-AWS.md recommends below 1 on every run. The unit timeout, --maintenance-minutes from a
+// start before the ID time, ends the run; an older copy outlived it and holds space the next
+// backup needs.
+export async function backupInProgressBytes({ dataDir, outputDir, maintenanceMinutes, now }) {
+	if (!outputDir) return 0;
+	try {
+		const [data, output] = await Promise.all([stat(dataDir), stat(outputDir)]);
+		if (data.dev !== output.dev) return 0;
+	} catch {
+		return 0;
+	}
+	let bytes = 0;
+	for (const name of await readdir(outputDir).catch(() => [])) {
+		const match = backupCopy.exec(name);
+		if (!match) continue;
+		const [, year, month, day, hour, minute, second] = match;
+		const age = now.getTime() - Date.parse(`${year}-${month}-${day}T${hour}:${minute}:${second}Z`);
+		if (age >= 0 && age < maintenanceMinutes * 60_000)
+			bytes += await directoryBytes(join(outputDir, name));
+	}
+	return bytes;
 }
 
 export function usedPercent({ free, total }) {
@@ -114,7 +148,7 @@ async function main() {
 	const base = "http://127.0.0.1:8088";
 	const [deep, cron] = await Promise.all(
 		["/api/health", "/api/health/cron"].map((path) =>
-			probe(`${base}${path}`, settings.CRON_SECRET, fetch),
+			probe(`${base}${path}`, settings.HEALTH_PROBE_SECRET, fetch),
 		),
 	);
 	const redisInfo = await compose
@@ -135,7 +169,15 @@ async function main() {
 			config.maintenanceMinutes,
 			now,
 		),
-		dataDisk: await diskOf(settings.DATA_DIR),
+		dataDisk: {
+			...(await diskOf(settings.DATA_DIR)),
+			inProgress: await backupInProgressBytes({
+				dataDir: settings.DATA_DIR,
+				outputDir: config.outputDir,
+				maintenanceMinutes: config.maintenanceMinutes,
+				now,
+			}),
+		},
 		rootDisk: await diskOf("/"),
 		backupAgeHours: await backupAge(settings.DATA_DIR, now),
 	});

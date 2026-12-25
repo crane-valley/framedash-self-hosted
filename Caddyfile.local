@@ -2,6 +2,13 @@
 	request_body {
 		max_size 12MB
 	}
+	# No caller is outside the host: the scheduler and backup.mjs reach web without the proxy.
+	# Next.js also serves a route under /_next/data/<build>/. This rule only saves web the request:
+	# web itself refuses a cron request that carries the X-Framedash-Public-Proxy header set below.
+	@cron path_regexp (?i)^(/_next/data/[^/]+)?/api/cron([/.]|$)
+	handle @cron {
+		respond 404
+	}
 	@ingest path /v1/events /v1/events/*
 	handle @ingest {
 		reverse_proxy ingest:8080 {
@@ -13,6 +20,13 @@
 	handle {
 		reverse_proxy web:3000 {
 			header_up -CF-Connecting-IP
+			header_up X-Framedash-Public-Proxy 1
+			# Next.js routing headers that no browser sends.
+			header_up -X-Middleware-*
+			header_up -X-Invoke-*
+			header_up -X-Nextjs-Data
+			header_up -X-Matched-Path
+			header_up -X-Now-Route-Matches
 			header_up X-Forwarded-For {remote_host}
 			header_up X-Real-IP {remote_host}
 		}

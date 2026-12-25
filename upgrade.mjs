@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { copyFile, open, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { copyFile, readFile, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
@@ -14,17 +14,26 @@ import {
 	readKey,
 	verifyBackup,
 } from "./backup.mjs";
-import { assertLoopbackHealth, removeLock, withMaintenanceLock } from "./maintenance.mjs";
+import {
+	assertLoopbackHealth,
+	removeLock,
+	withMaintenanceLock,
+	writeDurable,
+} from "./maintenance.mjs";
 
 const run = promisify(execFile);
 const installDirectory = dirname(fileURLToPath(import.meta.url));
 
-export const supportedSources = ["1.1.0", "1.2.0", "1.2.1"];
+// Empty on purpose: this release requires TLS for SMTP, splits the Compose networks and expects the
+// metadata firewall, and no installation of an earlier release was upgraded across that (ADR 0047).
+export const supportedSources = [];
 const backupMaxAgeHours = 24;
 const healthTimeoutMs = 300_000;
 const healthPollMs = 5_000;
 const skipBackupValue = "accept-unrecoverable-failure";
 const releaseVersion = /^\d+\.\d+\.\d+$/;
+const resumeAdvice =
+	"This upgrade had begun to stop services. Rerun the same command to resume it. Remove a leftover maintenance lock first only if it names an upgrade, and the old release's .env.backup-lock only along with it, once that task and its containers have stopped; never remove a lock that a backup or restore owns. If a migration failed, restore the backup into a new installation of the previous release: see OPERATIONS.md.";
 
 export const journalPath = (dataDir) => `${dataDir}.upgrade-journal.json`;
 
@@ -36,6 +45,10 @@ export function assertUpgrade(fromVersion, toVersion) {
 	const delta = a.map((part, index) => b[index] - part).find((value) => value !== 0) ?? 0;
 	if (delta <= 0)
 		throw new Error(`Refusing ${fromVersion} to ${toVersion}: downgrades are not supported`);
+	if (supportedSources.length === 0)
+		throw new Error(
+			`Refusing ${fromVersion} to ${toVersion}: no earlier release can be upgraded to it in place. Install ${toVersion} fresh (README.md, Install sequence); a backup restores only into the release that wrote it`,
+		);
 	if (!supportedSources.includes(fromVersion))
 		throw new Error(`${toVersion} was not tested from ${fromVersion}; that path is unsupported`);
 }
@@ -118,18 +131,6 @@ async function sha256(path) {
 	const hash = createHash("sha256");
 	await pipeline(createReadStream(path), hash);
 	return hash.digest("hex");
-}
-
-async function writeDurable(path, text) {
-	const temporary = `${path}.tmp`;
-	const file = await open(temporary, "w", 0o600);
-	try {
-		await file.writeFile(text);
-		await file.sync();
-	} finally {
-		await file.close();
-	}
-	await rename(temporary, path);
 }
 
 async function waitForHealth(secret) {
@@ -253,7 +254,7 @@ async function main() {
 		await compose.text(["up", "-d", "--no-build"]);
 		// Plain up returns before healthchecks, and /api/health does not cover every service.
 		await compose.text(["up", "-d", "--wait", "--wait-timeout", "300", "--no-build", ...services]);
-		await waitForHealth(settings.CRON_SECRET);
+		await waitForHealth(settings.HEALTH_PROBE_SECRET);
 		// Past this point the upgrade has succeeded, so a host-service failure must not rerun it.
 		await rm(journalFile, { force: true });
 		await refreshHostServices();
@@ -280,16 +281,18 @@ async function main() {
 				log,
 			});
 		}),
-	);
+	).catch(async (error) => {
+		// Read now, not remembered: only a journal still there means a stop is left to resume.
+		const journal = await readJournal().catch(() => null);
+		if (journal?.from !== source.version || journal.to !== target.version) throw error;
+		throw new Error(`${error.message}\n${resumeAdvice}`);
+	});
 	console.log(JSON.stringify({ success: true, from: source.version, to: target.version }));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	main().catch((error) => {
 		console.error(`Upgrade failed: ${error.message}`);
-		console.error(
-			"Remove the maintenance lock and the old release's .env.backup-lock only if no upgrade task is running, then rerun the same command. If a migration failed, restore the backup into a new installation of the previous release: see OPERATIONS.md.",
-		);
 		process.exitCode = 1;
 	});
 }

@@ -50,6 +50,63 @@ const required = (name, fallback) => {
 		throw new Error(`Provide --${name} without quotes or newlines`);
 	return value;
 };
+// Web requires STARTTLS for smtp:// unless the URL says requireTLS=false (ADR 0047). No other
+// parameter is accepted here, because nodemailer lets some of them (service) replace the host and
+// port the operator reviewed.
+// The same reading as apps/web/src/lib/notifications/smtp-url.ts, which web applies at startup
+// and for every mail: a URL accepted here and refused there would install and then send nothing.
+function acceptsSmtpHost(host) {
+	const rooted = host.endsWith(".");
+	const labels = (rooted ? host.slice(0, -1) : host).split(".");
+	if (host.length > (rooted ? 254 : 253)) return false;
+	if (!labels.every((label) => /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label)))
+		return false;
+	if (!/^[0-9]+$/.test(labels.at(-1))) return true;
+	return (
+		!rooted &&
+		labels.length === 4 &&
+		labels.every((label) => /^(0|[1-9][0-9]{0,2})$/.test(label) && Number(label) <= 255)
+	);
+}
+function acceptsSmtpAddress(address) {
+	const portAt = address.lastIndexOf(":");
+	const host = portAt === -1 ? address : address.slice(0, portAt);
+	const portText = portAt === -1 ? "1" : address.slice(portAt + 1);
+	if (!acceptsSmtpHost(host)) return false;
+	const port = /^[0-9]{1,5}$/.test(portText) ? Number(portText) : 0;
+	return port >= 1 && port <= 65535;
+}
+function acceptsSmtpUserinfo(userinfo) {
+	if (userinfo.includes("@") || userinfo.includes("/")) return false;
+	const colon = userinfo.indexOf(":");
+	if (colon < 1 || colon === userinfo.length - 1) return false;
+	try {
+		decodeURIComponent(userinfo);
+		return true;
+	} catch {
+		return false;
+	}
+}
+function acceptsSmtpUrl(value) {
+	const secure = value.startsWith("smtps://");
+	if ((!secure && !value.startsWith("smtp://")) || /[\s#\\]/.test(value)) return false;
+	const [location = "", ...queries] = value.slice(secure ? 8 : 7).split("?");
+	const query = queries.join("?");
+	if (queries.length > 0 && (secure || !["requireTLS=true", "requireTLS=false"].includes(query)))
+		return false;
+	const authority = location.endsWith("/") ? location.slice(0, -1) : location;
+	const at = authority.lastIndexOf("@");
+	return (
+		acceptsSmtpAddress(authority.slice(at + 1)) &&
+		(at === -1 || acceptsSmtpUserinfo(authority.slice(0, at)))
+	);
+}
+const smtpUrl = (value) => {
+	if (acceptsSmtpUrl(value)) return value;
+	throw new Error(
+		"--smtp-url must be smtps://HOST:465, or smtp://HOST:587, which requires STARTTLS. HOST is a DNS name or an IPv4 address, optionally after USER:PASSWORD@. Only for a relay that is plaintext on purpose, say so with smtp://HOST:25/?requireTLS=false. No other URL parameter is accepted here",
+	);
+};
 const region = required("region", local ? "us-east-1" : undefined);
 const domain = required("domain", test ? "localhost:8088" : undefined);
 if (
@@ -119,7 +176,9 @@ const settings = {
 		local ? `http://localstack:4566/queue/${region}/000000000000/framedash-dead-letter` : undefined,
 	),
 	S3_BUCKET_NAME: required("bucket", local ? "framedash-self-hosted-local" : undefined),
-	SMTP_URL: required("smtp-url", test ? "smtp://mailpit:1025" : undefined),
+	SMTP_URL: smtpUrl(
+		required("smtp-url", test ? "smtp://mailpit:1025/?requireTLS=false" : undefined),
+	),
 	EMAIL_FROM: required("email-from", test ? "Framedash <noreply@localhost>" : undefined),
 	ADMIN_EMAIL: normalizeBootstrapAdminEmail(required("admin-email")),
 	ADMIN_PASSWORD: secret("admin-password", 24, "base64url"),
@@ -135,6 +194,7 @@ const settings = {
 	REDIS_REST_TOKEN: secret("redis-rest-token"),
 	AUTH_SECRET: secret("auth-secret"),
 	CRON_SECRET: secret("cron-secret"),
+	HEALTH_PROBE_SECRET: secret("health-probe-secret"),
 	AUDIT_LOG_HASH_SECRET: secret("audit-log-hash-secret"),
 	ERASURE_SUPPRESSION_HASH_SECRET: secret("erasure-suppression-hash-secret"),
 	PLAYER_ERASURE_ENCRYPTION_KEY: secret("player-erasure-encryption-key", 32, "base64"),

@@ -17,15 +17,16 @@ public-HTTPS mode remains a reference only. Use Node 22, Docker Engine and Docke
 newer. This release requires a Linux data filesystem and a single host; no supported ARM or
 multi-host deployment is provided.
 
-Release 1.2.2 is a patch release of 1.2.1 with rebuilt images (Next.js security fix, Y-up heatmap
-fix) plus installer changes (ingest maintenance switch, scoped secrets for internal containers,
-and healthchecks on web and ingest). It provides an always-on production deployment with alarms,
-nightly backup and upgrades from 1.1.0, 1.2.0 or 1.2.1, on one host with no high availability.
-Production uses m7i.xlarge with 16 GiB memory.
+Release 2.0.0 is a breaking release and is installed fresh. No earlier release upgrades to it in
+place, and a backup restores only into the release that wrote it; see
+[Upgrades](OPERATIONS.md#upgrades). It provides an always-on production deployment with alarms and
+nightly backup on one host with no high availability. Production uses m7i.xlarge with 16 GiB memory.
 
 The 1.2.0 production stack was rehearsed on AWS on an m7i.xlarge host with an internal ALB and
-alarms: every accepted event was inserted at up to 3,000 events/s over 10 minutes. See
-[Validation details](OPERATIONS.md#validation-details).
+alarms, on an older template and network layout: every accepted event was inserted at up to 3,000
+events/s over 10 minutes. The validation results of 2.0.0, local and on AWS, are in the
+[release notes of v2.0.0](https://github.com/crane-valley/framedash-self-hosted/releases/tag/v2.0.0).
+See [Validation details](OPERATIONS.md#validation-details).
 
 ## Choose a route
 
@@ -63,8 +64,8 @@ each downloaded file; run `verify-asset` for each one. Checksums alone prove int
 releases are immutable with GitHub-signed attestations:
 
 ```sh
-gh release verify v1.2.2 --repo crane-valley/framedash-self-hosted
-gh release verify-asset v1.2.2 FILE --repo crane-valley/framedash-self-hosted
+gh release verify v2.0.0 --repo crane-valley/framedash-self-hosted
+gh release verify-asset v2.0.0 FILE --repo crane-valley/framedash-self-hosted
 sha256sum --check ASSET_SHA256SUMS.txt
 ```
 
@@ -134,33 +135,21 @@ node compose.mjs --configfile .env -- -f compose.yml -f compose.preview.yml run 
 
 The included Caddy public-HTTPS configuration is a reference only.
 
-The local backup drill passed on 1.2.0 final candidate images. An earlier candidate's restore drill
-passed on a separate AWS stack (6m41s to full service, small data). On AWS, 1.2.0 final candidate
-images verified private-subnet deployment, internal ALB routing, nightly backup, and up to 3,000
-events/s for 10 minutes. Upgrading in place from 1.1.0 to 1.2.0 was tested locally with data
-preserved, but has not been rehearsed on AWS. Enterprise SSO, browser visual checks, AWS upgrades,
-DLQ redrive on AWS (verified locally only), and replay into a restored installation remain
-unverified.
+The following results are from 1.2.0 on its own template and network layout. The local backup drill
+passed on 1.2.0 final candidate images. An earlier candidate's restore drill passed on a separate
+AWS stack (6m41s to full service, small data). On AWS, 1.2.0 final candidate images verified
+private-subnet deployment, internal ALB routing, nightly backup, and up to 3,000 events/s for 10
+minutes. An AWS soak on 1.2.0 ran 15h35m at 200 events/s with zero failures (zero failed batches
+after sender retries and nothing lost; the nightly backup returned 502 for about 3m16s while the
+sender retried) and exact counts, stopped early by cost decision instead of the planned 72 hours. A
+final 1.2.0 restore drill into a separate AWS stack succeeded with full service 7m17s after the
+second stack completed (stack creation itself took 5m12s) and exact count matching.
 
-Release 1.2.2 was validated locally only (not rehearsed on AWS).
+The validation results of 2.0.0, local and on AWS, are in the
+[release notes of v2.0.0](https://github.com/crane-valley/framedash-self-hosted/releases/tag/v2.0.0).
 
-A fresh install with the new 1.2.2 images passed ingest smoke, account smoke, unauthenticated MCP
-401, deep and cron health 200, retry smoke, scoped secrets, web and ingest healthchecks, the
-maintenance switch (off: 401, on: 503 with Retry-After 60), and the backup and restore drill.
-In-place upgrades to 1.2.2 were tested from 1.2.1, 1.2.0 and 1.1.0, each using that release's
-published installer. The 1.2.2 image tags were removed first so the upgrade loaded images from the
-archive. The upgrade was checked to refuse without backup arguments, with a wrong key, and while a
-backup lock was present; it was killed right after journaling the stop (phase `stopping`), refused
-to rerun while the lock stood, and completed on rerun. Migrate, which includes migration 0073,
-completed. Each upgrade kept its data and then passed web and ingest health, deep and cron health,
-ingest and account smokes, and a 1.2.2 backup.
-
-An AWS soak ran 15h35m at 200 events/s with zero failures (zero failed batches after sender retries
-and nothing lost; the nightly backup returned 502 for about 3m16s while the sender retried) and
-exact counts, stopped early by cost decision instead of the planned 72 hours. A final restore drill
-into a separate AWS stack succeeded
-with full service 7m17s after the second stack completed (stack creation itself took 5m12s) and
-exact count matching. A 72 hour soak and more than one nightly backup on AWS remain unverified.
+Enterprise SSO, browser visual checks, DLQ redrive on AWS (verified locally only), replay into a
+restored installation, a 72 hour soak, and more than one nightly backup on AWS remain unverified.
 
 See [Validation details](OPERATIONS.md#validation-details) for full results and operational limits.
 

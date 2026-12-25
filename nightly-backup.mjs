@@ -1,10 +1,10 @@
 import { execFile, spawn } from "node:child_process";
-import { readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseEnv, promisify } from "node:util";
 import { readKey, verifyBackup } from "./backup.mjs";
-import { readHostConfig, withMaintenanceLock } from "./maintenance.mjs";
+import { readHostConfig, withMaintenanceLock, writeDurable } from "./maintenance.mjs";
 
 const run = promisify(execFile);
 const backupName = /^framedash-backup-\d{8}T\d{6}Z-[0-9a-f]{8}$/;
@@ -23,11 +23,48 @@ export function uploadOrder(files) {
 	return [...files.filter((name) => name !== "manifest.enc").sort(), "manifest.enc"];
 }
 
-export async function removeUploadedAndOlder(outputDir, id) {
-	for (const name of await readdir(outputDir))
-		if (backupName.test(name) && name <= id)
-			await rm(join(outputDir, name), { recursive: true, force: true });
+// Beside the directory, not in it: verify and restore refuse a file the manifest does not name.
+const uploadedSuffix = ".uploaded";
+// The template's shortest BackupRetentionDays is 7, so an upload younger than this is still in the
+// bucket; an older one may have expired, and its local copy may be the last.
+const uploadTrustedMs = 3 * 24 * 3_600_000;
+
+export async function removeLocalCopies(outputDir, { supersededBy, markedAfter = 0 } = {}) {
+	const names = await readdir(outputDir).catch((error) => {
+		if (error.code === "ENOENT") return [];
+		throw error;
+	});
+	const ids = new Set();
+	const aged = [];
+	for (const name of names) {
+		const marked = name.endsWith(uploadedSuffix) ? name.slice(0, -uploadedSuffix.length) : "";
+		if (backupName.test(marked))
+			if ((await stat(join(outputDir, name))).mtimeMs >= markedAfter) ids.add(marked);
+			else aged.push(marked);
+		if (backupName.test(name) && supersededBy && name <= supersededBy) ids.add(name);
+	}
+	for (const id of ids) {
+		await rm(join(outputDir, id), { recursive: true, force: true });
+		// Last, so a run cut off mid-removal leaves the marker for the next run to finish.
+		await rm(join(outputDir, `${id}${uploadedSuffix}`), { force: true });
+	}
+	return aged.filter((id) => !ids.has(id));
 }
+
+async function recentGoodId(readState, since) {
+	try {
+		const { id, lastGoodAt } = JSON.parse(await readState());
+		return backupName.test(id) && Date.parse(lastGoodAt) >= since ? id : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export const lockedRemoval = (dataDir, log) => (outputDir, options) =>
+	// An upgrade or restore may be reading a copy; a later run retries the cleanup.
+	withMaintenanceLock(dataDir, "backup cleanup", () => removeLocalCopies(outputDir, options)).catch(
+		(error) => log(`Local cleanup skipped: ${error.message}`),
+	);
 
 function runBackup(args, cwd) {
 	return new Promise((done, fail) => {
@@ -68,12 +105,22 @@ export async function nightlyBackup({
 	createBackup,
 	verify,
 	upload,
-	removeLocal = removeUploadedAndOlder,
+	removeLocal = removeLocalCopies,
 	listFiles = readdir,
 	writeState,
+	readState,
 	now = () => new Date(),
 	log = () => {},
 }) {
+	const markedAfter = now().getTime() - uploadTrustedMs;
+	// An uploaded copy left behind would hold the free space create checks for, so on a disk sized
+	// to the documented minimum no later run could start.
+	const aged = await removeLocal(config.outputDir, {
+		supersededBy: await recentGoodId(readState, markedAfter),
+		markedAfter,
+	});
+	for (const kept of aged ?? [])
+		log(`${kept} kept: uploaded over 3 days ago, so its bucket copy may have expired`);
 	const { exitCode, result } = await createBackup();
 	const outcome = outcomeOf(exitCode, result);
 	if (outcome === "failed") throw new Error("The backup failed; see the service journal");
@@ -81,16 +128,18 @@ export async function nightlyBackup({
 	const id = result.backup.split(/[\\/]/).at(-1);
 	for (const name of uploadOrder(await listFiles(result.backup)))
 		await upload(join(result.backup, name), `${id}/${name}`);
+	await writeDurable(`${result.backup}${uploadedSuffix}`, "");
 	if (outcome === "incomplete") {
 		log(`${id} uploaded but incomplete: queued events or dead letters remain`);
+		await removeLocal(config.outputDir, { markedAfter });
 		return 2;
 	}
 	await writeState(
 		JSON.stringify({ lastGoodAt: now().toISOString(), id, release: result.release }),
 	);
-	// Only a good upload makes the older local copies redundant.
-	await removeLocal(config.outputDir, id);
 	log(`${id} uploaded`);
+	// Only a good upload makes the unmarked older copies redundant.
+	await removeLocal(config.outputDir, { supersededBy: id, markedAfter });
 	return 0;
 }
 
@@ -135,11 +184,8 @@ async function main() {
 				"--only-show-errors",
 			]),
 		writeState: (text) => writeState(settings.DATA_DIR, text),
-		removeLocal: (outputDir, id) =>
-			// An upgrade or restore may be reading an older copy; the next good run retries the cleanup.
-			withMaintenanceLock(settings.DATA_DIR, "backup cleanup", () =>
-				removeUploadedAndOlder(outputDir, id),
-			).catch((error) => console.log(`Local cleanup skipped: ${error.message}`)),
+		readState: () => readFile(backupStatePath(settings.DATA_DIR), "utf8"),
+		removeLocal: lockedRemoval(settings.DATA_DIR, console.log),
 		log: console.log,
 	});
 	process.exitCode = exitCode;
