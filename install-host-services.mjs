@@ -4,11 +4,47 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, parseEnv, promisify } from "node:util";
 import { readKey } from "./backup.mjs";
-import { assertLoopbackHealth, readHostConfig, withMaintenanceLock } from "./maintenance.mjs";
+import {
+	assertLoopbackHealth,
+	readHostConfig,
+	withMaintenanceLock,
+	writeDurable,
+} from "./maintenance.mjs";
 
 const run = promisify(execFile);
 const systemdDirectory = "/etc/systemd/system";
 const hostConfigPath = "/etc/framedash/host.json";
+const dockerDropInDirectory = "/etc/systemd/system/docker.service.d";
+export const imdsFirewallPath = "/usr/local/sbin/framedash-imds-firewall";
+// The raw table sees a packet before any Docker chain, and PREROUTING only packets that arrive on
+// an interface: no Docker rule can re-admit a container, and the host's own agents keep the role.
+// The chain is emptied and refilled in one iptables-restore commit: with --noflush a declared
+// chain is flushed, so a rerun, or two runs that overlap (Docker's ExecStartPre and this
+// installer), never leave it open or refusing the role bridge. The jump has to be the first rule
+// of PREROUTING, not just present: a rule above it that accepts the packet would end the table
+// before the chain is reached. The last lines fail the run unless both hold (ADR 0047).
+export const imdsFirewallScript = `#!/bin/sh
+set -eu
+rule() { iptables -w -t raw "$@"; }
+iptables-restore -w --noflush <<'RULES'
+*raw
+:FRAMEDASH-IMDS - [0:0]
+-A FRAMEDASH-IMDS -i framedash-role -j RETURN
+-A FRAMEDASH-IMDS -j DROP
+COMMIT
+RULES
+first() { rule -S PREROUTING | sed -n 2p; }
+jump="-A PREROUTING -d 169.254.169.254/32 -j FRAMEDASH-IMDS"
+test "$(first)" = "$jump" ||
+	rule -I PREROUTING 1 -d 169.254.169.254/32 -j FRAMEDASH-IMDS
+test "$(rule -S FRAMEDASH-IMDS)" = "-N FRAMEDASH-IMDS
+-A FRAMEDASH-IMDS -i framedash-role -j RETURN
+-A FRAMEDASH-IMDS -j DROP"
+test "$(first)" = "$jump"
+`;
+export const imdsDockerDropIn = `[Service]
+ExecStartPre=${imdsFirewallPath}
+`;
 const units = [
 	"framedash-monitor.service",
 	"framedash-monitor.timer",
@@ -126,6 +162,7 @@ export function hostConfig(values, installDir) {
 
 const systemctl = (...args) => run("systemctl", args);
 
+// The metadata firewall stays: removing monitoring must not hand the instance role to containers.
 async function uninstall() {
 	await systemctl("disable", "--now", "framedash-monitor.timer", "framedash-backup.timer").catch(
 		() => {},
@@ -179,6 +216,10 @@ async function main() {
 		}
 		for (const [name, text] of Object.entries(rendered))
 			await writeFile(join(systemdDirectory, name), text, { mode: 0o644 });
+		await writeDurable(imdsFirewallPath, imdsFirewallScript, 0o755);
+		await mkdir(dockerDropInDirectory, { recursive: true });
+		await writeDurable(join(dockerDropInDirectory, "framedash-imds.conf"), imdsDockerDropIn, 0o644);
+		await run(imdsFirewallPath);
 		await systemctl("daemon-reload");
 		await systemctl(
 			"enable",

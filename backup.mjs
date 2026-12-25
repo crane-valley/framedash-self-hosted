@@ -427,14 +427,14 @@ export function createCompose(configfile, forwarded, settings, baseEnvironment =
 	};
 }
 
+// No --password: the client reads CLICKHOUSE_PASSWORD from the container environment, and an
+// argument would show it in the process list while the client starts.
 const clickhouseArgs = (query) => [
 	"exec",
 	"-T",
 	"clickhouse",
-	"sh",
-	"-c",
-	`exec clickhouse-client --password "$CLICKHOUSE_PASSWORD" --query "$1"`,
-	"sh",
+	"clickhouse-client",
+	"--query",
 	query,
 ];
 const psqlArgs = (query) => [

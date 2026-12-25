@@ -1,12 +1,50 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { link, readFile, rm, writeFile } from "node:fs/promises";
+import { link, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
 
 export const lockPath = (dataDir) => `${dataDir}.maintenance-lock`;
+
+// The rename is durable only once its directory entry is: without this a crash right after a first
+// install can bring the host back without the file. Windows, where only the tests run, cannot
+// sync a directory and answers EPERM.
+async function syncDirectory(directory) {
+	const handle = await open(directory, "r");
+	try {
+		await handle.sync();
+	} catch (error) {
+		if (process.platform !== "win32" || error.code !== "EPERM") throw error;
+	} finally {
+		await handle.close();
+	}
+}
+
+// Written beside the target, synced and renamed over it: a run that dies midway leaves the earlier
+// file, never a cut-off one. systemd would read a truncated drop-in as a valid one without its
+// ExecStartPre and start Docker with no metadata firewall. The temporary name is new for every
+// call and created exclusively, because two installs can overlap (--reuse-existing takes no
+// lock) and a shared name would let one truncate what the other is about to rename.
+export async function writeDurable(path, text, mode = 0o600) {
+	const temporary = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+	const file = await open(temporary, "wx", mode);
+	try {
+		try {
+			await file.writeFile(text);
+			await file.chmod(mode);
+			await file.sync();
+		} finally {
+			await file.close();
+		}
+		await rename(temporary, path);
+	} catch (error) {
+		await rm(temporary, { force: true });
+		throw error;
+	}
+	await syncDirectory(dirname(path));
+}
 
 export async function readHostConfig(path) {
 	const config = JSON.parse(await readFile(path, "utf8"));

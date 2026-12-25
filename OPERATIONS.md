@@ -45,9 +45,97 @@ node compose.mjs --configfile .env -- -f compose.yml -f compose.preview.yml ps
 curl --fail http://localhost:8088/api/health
 ```
 
-GET `/api/health/cron` with `Authorization: Bearer $CRON_SECRET` returns 200 when every scheduled
-cron is fresh and 503 otherwise. See [Backup and restore](#backup-and-restore) for backup and
+GET `/api/health/cron` with `Authorization: Bearer $HEALTH_PROBE_SECRET` returns 200 when every
+scheduled cron is fresh and 503 otherwise. Use `HEALTH_PROBE_SECRET` for anything that asks through
+the proxy, as the host monitor does: it opens the two health endpoints only and cannot run a cron,
+so `CRON_SECRET` never has to pass the proxy. See [Backup and restore](#backup-and-restore) for backup and
 restore procedures.
+
+Four daily scheduler jobs delete data or accounts by the rules of the hosted service:
+
+- `verification-token-purge` (04:45 UTC) deletes expired email-verification, password-reset and
+  password-setup tokens, at most 10,000 per run. It also clears password changes that were not
+  confirmed within 24 hours of the request, at most 1,000 per run.
+- `audit-log-retention` (03:40 UTC) deletes audit log rows and policy-notice send records older
+  than 2,555 days (7 years).
+- `inactive-account-deletion` (04:30 UTC) emails a warning to accounts that have not signed in for
+  365 days, at most 10 per run, and schedules each for deletion 30 days later.
+  `process-deletions` (03:00 UTC) then deletes the account and emails a confirmation, unless the
+  account signed in during the 30 days. An account is exempt while it is a member of a workspace
+  whose `plan_id` is not `free`, whose `subscription_status` is `active`, `trialing` or
+  `past_due`, whose trial has not ended, or one of whose API keys was used within the last
+  365 days. The bootstrap workspace is exempt by its plan and status. So this reaches accounts that no longer belong to the workspace.
+- `never-activated-purge` (04:15 UTC) deletes the telemetry of a workspace whose `plan_id` is
+  `free`, that was created more than 30 days ago and was never activated. The bootstrap workspace
+  is `enterprise` (`team` when bootstrapped from a preview) and is not selected.
+
+These messages go out through `SMTP_URL`. Before changing `plan_id` or `subscription_status` in
+PostgreSQL, check the change against the rules above, because these two columns decide which
+accounts and workspaces the jobs select.
+
+Cron routes cannot be run through the proxy. They are for the scheduler and `backup.mjs`, which
+reach the web service inside the host without the proxy; nothing outside the host needs them. The
+proxy answers 404 for `/api/cron/*` and for the same routes under `/_next/data/`, and it sets
+`X-Framedash-Public-Proxy` on every request it forwards to web; web answers 404 to a cron request
+that carries that header, with or without `CRON_SECRET`. If you replaced the shipped Caddyfile,
+keep its `@cron` rule and the `header_up` lines of the web block, or cron routes are reachable
+from outside again, protected by `CRON_SECRET` only. Both health endpoints stay reachable through
+the proxy, with `HEALTH_PROBE_SECRET`.
+
+`SMTP_URL` is `smtps://HOST:465` (TLS from the first byte) or `smtp://HOST:587`, which requires
+STARTTLS: web upgrades the connection before it sends credentials or mail, and sends nothing when
+the relay does not upgrade. The failure is logged for each message (`STARTTLS` in the error), not
+at startup, so send a test message after configuring: a password reset for your own account is
+enough. Only for a relay that is plaintext on purpose (for example one on the same private
+network), say so with `smtp://HOST:25/?requireTLS=false`; nothing else allows plaintext, including
+`ignoreTLS` and `opportunisticTLS`. These forms (and an explicit `?requireTLS=true`) are the
+only ones `configure.mjs` and web accept; the port may be any from 1 to 65535 and may be left
+out (465 for `smtps://`, 587 for `smtp://`). HOST is a DNS name or an IPv4 address, and the relay
+has to be reachable over IPv4: the web service has no IPv6 route in the shipped Compose networks,
+so a name that resolves only to an IPv6 address does not connect. Credentials are
+`USER:PASSWORD@` with both parts present. A URL with any other parameter, a path, another scheme or a space is refused:
+`configure.mjs` stops, and when such a URL is edited into `.env` by hand the web service does
+not start (its log names `SMTP_URL`) until it is corrected. After editing `SMTP_URL`, recreate the web service as shown under
+Entitlements in `PARITY.md`.
+
+Containers and the network. `compose.yml` creates three Docker networks. `backend` carries
+service-to-service traffic and has no route off the host; PostgreSQL, ClickHouse, Redis, its REST
+bridge, the scheduler and the one-shot services are on nothing else. `edge` gives the proxy its
+published ports and outbound access. `role` is for web, ingest and consumer, the three services
+that call AWS, and its bridge is named `framedash-role`. On a host created from the template, a
+firewall rule lets only that bridge, and the host itself, reach the EC2 instance metadata service
+at `169.254.169.254`, so no other container can obtain the instance role. Check it with:
+
+```sh
+iptables -w -t raw -S PREROUTING
+iptables -w -t raw -S FRAMEDASH-IMDS
+```
+
+The first lists `-A PREROUTING -d 169.254.169.254/32 -j FRAMEDASH-IMDS` as the first rule of that
+chain; the second lists `-A FRAMEDASH-IMDS -i framedash-role -j RETURN` followed by
+`-A FRAMEDASH-IMDS -j DROP`. If either check fails, rerun `/usr/local/sbin/framedash-imds-firewall`
+before relying on this isolation. Docker runs `/usr/local/sbin/framedash-imds-firewall` before it
+starts and does not start if the rule cannot be applied. If you add a container of your own that
+needs the instance role, attach it to `role`; do not rename that network's bridge.
+`install-host-services.mjs` installs the same rule. Do not run it on a host that runs an earlier
+release: that release has no `framedash-role` bridge, so its web, ingest and consumer would lose the
+instance role.
+
+Every service drops all default Linux capabilities and adds back only what it needs. The proxy keeps `NET_BIND_SERVICE`, and
+PostgreSQL, ClickHouse and Redis keep `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID` and `SETUID`,
+which their entrypoints and `backup.mjs` use on the data directory. Without `NET_RAW` a container
+cannot use ARP to answer for another container's address on a shared network. Do not add capabilities to a
+service.
+
+The proxy listens on IPv4 only. Publish an A record for the host and no AAAA record. Docker would
+hand every IPv6 connection to the proxy from one internal address, which would put all IPv6
+clients into one rate-limit bucket, so IPv6 is not published at all. For IPv6 clients, use a load
+balancer that forwards the client address (the ALB route): `Caddyfile.alb` takes the address the
+ALB appended to `X-Forwarded-For`, IPv4 or IPv6, and the dashboard limits count an IPv6 client by
+its /64. The ALB this release's template creates is IPv4 only; a dual-stack ALB is your own
+change to it, the ALB still reaches the host over IPv4 (`--trusted-proxy-cidrs` stays IPv4), and
+its client port preservation attribute has to stay off, because an entry with a port is not
+taken and the request then counts under the ALB's address.
 
 ### Migrations
 
@@ -57,8 +145,11 @@ application starts. Never edit migration files or reset their journals to bypass
 ### Shutdown and replay
 
 Runtime containers have a three-minute Compose stop grace, except the scheduler which has 15 s
-(it has no SIGTERM handler). Ingest drains accepted requests and background work; consumers drain
-the current SQS batch, then close native database connections. The default SQS visibility lease is
+(it has no SIGTERM handler). Ingest stops accepting connections, finishes accepted requests and
+background work, and closes kept-alive proxy connections; connections still open after 60 seconds
+are cut, and work still unfinished 10 seconds later is abandoned so that database and
+error-reporting cleanup finish within the stop grace. Consumers drain the current SQS batch, then
+close native database connections. The default SQS visibility lease is
 120 seconds and renews during processing. On a host reboot under load, clients saw about 30 s of
 errors; a stop and start caused about 48 s. No `ServiceHealthAlarm` fired for those short outages,
 row snapshots were identical, and senders retried with no events missing.
@@ -73,13 +164,12 @@ are covered only inside that same window. Retain queues and rely on this tested 
 
 ### Updates and downgrades
 
-Keep the original configuration and privacy keys when updating. There is no in-place upgrade from
-a 0.1.0-preview release, so install a 1.x release fresh and move data only by your own reviewed
-process. Each later release states in its notes which versions it was tested to upgrade from, and
-any other path is unsupported. 1.2.2 upgrades in place from 1.1.0, 1.2.0 or 1.2.1, see
-[Upgrades](#upgrades). A downgrade is never supported, because replacing images does not roll back a
-migrated schema; back up first and test against a restored copy. Check the new release's archive
-SHA-256 and image IDs.
+Keep the original configuration and privacy keys when updating. No 0.1.0-preview or 1.x release can
+be upgraded to 2.0.0 in place, so install 2.0.0 fresh and move data only by your own reviewed
+process; see [Upgrades](#upgrades). Later releases state in their notes which versions they were
+tested to upgrade from, and any other path is unsupported. A downgrade is never supported, because
+replacing images does not roll back a migrated schema; back up first and test against a restored
+copy. Check the new release's archive SHA-256 and image IDs.
 
 Before replacing a host or image version, run a backup, record the release and the backup's output
 JSON, and test a restore; see [Backup and restore](#backup-and-restore).
@@ -142,10 +232,11 @@ aws secretsmanager get-secret-value --region "$AWS_REGION" --secret-id YOUR_SECR
     --output-dir /srv/framedash/backups -- -f compose.yml -f compose.preview.yml
 ```
 
-The instance role has no secret-read access and must not be given any, because application
-containers share that role. With `BackupRetentionDays` set it has `s3:PutObject` on the stack's
-backup bucket and nothing else there: it cannot read, list or delete backups. The shell running this
-example uses short-lived operator credentials, as described in
+The instance role has no Secrets Manager or KMS permission, and `DenyParameterRead` explicitly
+denies Parameter Store reads. It must not be given secret-read access, because web, ingest and
+consumer share it (the only containers that can obtain it). With `BackupRetentionDays` set it has
+`s3:PutObject` on the stack's backup bucket and nothing else there: it cannot read, list or delete
+backups. The shell running this example uses short-lived operator credentials, as described in
 [Off-host storage](#off-host-storage).
 
 A lost key means every backup made with it is unrecoverable; there is no reset. Keep the key for as
@@ -252,12 +343,35 @@ every file uploaded. Only then does it write `lastGoodAt` to
 So after a good run no local copy remains, and the host cannot read the bucket.
 
 An incomplete backup (exit 2) is verified and uploaded but is not good: state is not written, the
-local copy stays, the service exits 2 and shows failed. A non-empty dead-letter queue makes every
-run incomplete, so `DeadLetterAlarm` left unresolved becomes `BackupAgeAlarm`.
+service exits 2 and shows failed. A non-empty dead-letter queue makes every run incomplete, so
+`DeadLetterAlarm` left unresolved becomes `BackupAgeAlarm`.
+
+Once every file is uploaded, good or incomplete, the run writes an `ID.uploaded` marker beside the
+directory, logs `ID uploaded` or `ID uploaded but incomplete`, then deletes every marked copy, so an
+uploaded copy does not hold the free space the next run needs. Deletion takes the maintenance lock;
+if another task holds it, the journal says `Local cleanup skipped`, and the next run finishes the
+cleanup before it starts: marked copies, and for a good run in the state file also the copies up to
+and including it. An unmarked copy (a manual backup, or a run that ended before its marker) stays
+until a good run deletes the copies up to and including its own. Uploads more than 3 days old are
+never deleted unattended, because the shortest `BackupRetentionDays` is 7: such a marked copy stays,
+and each run logs `ID kept: uploaded over 3 days ago`.
+
+To delete a local copy by hand, first confirm with operator read credentials (see
+[Off-host storage](#off-host-storage)) that `aws s3 ls s3://YOUR_BACKUP_BUCKET/ID/` lists all five
+files. That is enough only for a copy whose journal line says `ID uploaded but incomplete`. Any other
+copy may be the only complete one: download it and run `backup.mjs verify` on the download first,
+because a listing does not prove the files are intact, and the bucket copy expires after
+`BackupRetentionDays`. Then, as root in the release directory, delete it under the maintenance lock
+so it cannot race an upgrade reading it:
+
+```sh
+node maintenance.mjs run -- rm -rf /srv/framedash/backups/ID /srv/framedash/backups/ID.uploaded
+```
 
 A failed run exits 1, including a backup whose services did not restart. It writes no state, so
 `LastBackupAgeHours` keeps growing. A failure partway through the upload leaves the objects already
-sent, with no manifest, and the local copy stays; a failure writing state comes after the upload.
+sent, with no manifest, and the local copy stays; a failure writing state comes after the upload and
+its marker, so the next run deletes that copy.
 
 An interrupted run (`systemctl stop`, service timeout or host shutdown) waits for services to
 restart (tested: all back in 60 s). If the signal lands exactly while ClickHouse is stopping, Compose
@@ -404,7 +518,8 @@ non-empty data directories, a different release or image, or a queue or bucket s
 backed-up installation. It rewrites `.env`: keeps this installation's `DOMAIN`, `APP_URL`,
 `AWS_REGION`, AWS credentials, SQS, S3, `DATA_DIR`, `EMAIL_FROM`, `SMTP_URL`,
 `TRUSTED_PROXY_CIDRS`; takes everything else from the backup, including database passwords,
-`AUTH_SECRET`, `CRON_SECRET`, audit and erasure secrets, admin credentials and SDK key; the
+`AUTH_SECRET`, `CRON_SECRET`, `HEALTH_PROBE_SECRET`, audit and erasure secrets, admin credentials
+and SDK key; the
 previous file is saved as `.env.pre-restore`. It extracts ClickHouse and Redis, starts the three
 stores, restores PostgreSQL in a single transaction, and compares migration journals and row
 counts (exact for PostgreSQL and plain MergeTree tables without a TTL; other ClickHouse tables
@@ -412,6 +527,25 @@ must exist).
 
 Application services stay stopped. A failed restore leaves a partly filled installation: discard it
 (delete the stack or empty `DATA_DIR`) and start again; do not repair.
+
+A restored copy holds the live installation's secrets and data. Its `AUTH_SECRET`, `CRON_SECRET`
+and `HEALTH_PROBE_SECRET` are production's, so a session cookie, a cron token or a health probe
+token accepted by one installation is accepted by the other, and it holds the same accounts,
+administrator password and SDK key. For a drill:
+
+- Keep the copy off every network except the operator's own access path: no public ingress, no
+  shared load balancer and no DNS name that users can reach.
+- When the drill ends, destroy the copy: the stack or host, its data volume and any snapshots of
+  it, `.env`, `.env.pre-restore`, the downloaded backup files, and the drill stack's S3 buckets,
+  which stack deletion keeps; see [Remove a drill's S3 data](#remove-a-drills-s3-data).
+- If the copy has to outlive the drill, first replace `AUTH_SECRET`, `CRON_SECRET` and
+  `HEALTH_PROBE_SECRET` in its `.env` with new random values and recreate `web` and `scheduler`,
+  which signs everyone out of the copy only. Without a new `HEALTH_PROBE_SECRET`, whoever sees the
+  copy's probe token (its proxy, its monitor) can read production's detailed health with it. The
+  copy's host monitor reads `.env` on every run and needs no other change; give a monitor of your
+  own the new value. The audit, erasure and encryption keys cannot be replaced, because audit
+  lookup and erasure replay depend on them, so such a copy still needs the protection production
+  has.
 
 `--same-aws-resources` is only for host replacement inside the same stack after confirming the
 original host is stopped or gone. Never use it on a drill.
@@ -497,7 +631,57 @@ On a production stack, after step 6 set up the backup key and host services as i
 
 For the drill, record backup time, restore duration, the JSON outputs, and dashboard project and
 event counts on both sides; then dispose of the second stack per
-[AWS replacement and disposal](#aws-replacement-and-disposal).
+[AWS replacement and disposal](#aws-replacement-and-disposal) and of its S3 data as follows.
+
+### Remove a drill's S3 data
+
+Deleting the drill stack keeps its application bucket, which holds the map images you copied into it,
+and, if `BackupRetentionDays` was set, its backup bucket with every backup the drill uploaded. Both
+are versioned, so deleting objects alone leaves all their versions. The production buckets are not
+part of the drill, including the backup bucket you downloaded the backup from: never use the commands
+below on them.
+
+Note the drill stack's `StorageBucketName` and `BackupBucketName` outputs before you delete it. After
+the deletion, run this from an operator workstation, once for each of the two buckets, with
+credentials that may list and delete object versions and delete the bucket:
+
+```sh
+set -eu
+EXPECTED_ACCOUNT_ID=YOUR_12_DIGIT_ACCOUNT_ID
+AWS_REGION=YOUR_AWS_REGION
+DRILL_BUCKET=BUCKET_OF_THE_DRILL_STACK
+PRODUCTION_BUCKET=StorageBucketName_OF_PRODUCTION
+PRODUCTION_BACKUP_BUCKET=BackupBucketName_OF_PRODUCTION
+test "$(aws sts get-caller-identity --query Account --output text)" = "$EXPECTED_ACCOUNT_ID"
+test "$DRILL_BUCKET" != "$PRODUCTION_BUCKET"
+test "$DRILL_BUCKET" != "$PRODUCTION_BACKUP_BUCKET"
+aws s3api get-bucket-tagging --region "$AWS_REGION" --bucket "$DRILL_BUCKET"
+```
+
+Continue only if the tags name the drill stack (`aws:cloudformation:stack-name`). The deletion cannot
+be undone:
+
+```sh
+page() {
+  aws s3api list-object-versions --region "$AWS_REGION" --bucket "$DRILL_BUCKET" \
+    --no-paginate --max-keys 200 --output json \
+    --query '{Objects: [Versions, DeleteMarkers][].{Key: Key, VersionId: VersionId}}'
+}
+batch=$(page)
+while printf '%s' "$batch" | grep -q VersionId; do
+  failed=$(aws s3api delete-objects --region "$AWS_REGION" --bucket "$DRILL_BUCKET" \
+    --delete "$batch" --query 'Errors[0].Message' --output text)
+  test "$failed" = None
+  batch=$(page)
+done
+aws s3api delete-bucket --region "$AWS_REGION" --bucket "$DRILL_BUCKET"
+aws s3api head-bucket --region "$AWS_REGION" --bucket "$DRILL_BUCKET"
+```
+
+The last command must fail with `404`. `delete-bucket` refuses a bucket that still holds a version. If
+you copied drill data into a bucket that holds anything else, add `--prefix DRILL_PREFIX/` to
+`list-object-versions`, leave out `delete-bucket`, and run `page` again at the end: `Objects` must be
+empty. These commands were tried on LocalStack only, not on AWS.
 
 ## AWS replacement and disposal
 
@@ -626,7 +810,7 @@ in the deployed alarm name. `Healthy` is reported by the monitor.
 | QueueAgeAlarm | The oldest queued event is older than 1800 seconds for 15 minutes; the consumer is behind or stopped. | Check the `consumer` service and logs, and ClickHouse health. Main queue retention is 4 days. |
 | DeadLetterAlarm | Messages reached the dead-letter queue. | Diagnose, then either redrive to the main queue as in [Redis full](#redis-full) or discard after review as in [Runtime configuration](DEPLOY-AWS.md#runtime-configuration). Retention is 14 days. Until the queue is empty, nightly backups are incomplete. |
 | ServiceHealthAlarm | For 3 minutes `Healthy` was 0 or missing: a service is not running or healthy, `/api/health` or `/api/health/cron` failed, Redis memory reached 80 percent of maxmemory, a maintenance task overran `--maintenance-minutes` with services still down, or the monitor stopped reporting. | `journalctl -u framedash-monitor.service`, Compose `ps`, both health endpoints, then the lock file. GET `/api/health/cron` lists stale crons. See [Redis full](#redis-full). |
-| BackupHeadroomAlarm | For 15 minutes the data disk could not hold the next backup: free space is below 1.2 times used space. | Follow [Disk growth](#disk-growth) before the next backup. |
+| BackupHeadroomAlarm | For 15 minutes the data disk could not hold the next backup: free space is below 1.2 times used space, counting a local backup started less than `--maintenance-minutes` ago as free space. | Delete local backups confirmed in the bucket, under the maintenance lock, as in [Nightly backup](#nightly-backup). If headroom is still short, follow [Disk growth](#disk-growth) before the next backup. |
 | RootDiskAlarm | The root disk was above 80 percent for 15 minutes, or no metric. It is 30 GiB; Docker data is on the data volume. | Find what grew; check `journalctl --disk-usage`. |
 | BackupAgeAlarm | No good uploaded backup in the last 36 hours, or no state yet. | Read `journalctl -u framedash-backup.service`. Clear the cause, then `systemctl start framedash-backup.service`. |
 
@@ -634,7 +818,9 @@ A run killed hard leaves `/srv/framedash/data.maintenance-lock`, which holds own
 startedAt. It is never taken over. It blocks later backups, so `BackupAgeAlarm` follows, and after
 `--maintenance-minutes` it no longer masks an unhealthy service. Remove it by hand only after
 confirming that task and its containers have stopped (`ps -p PID`, `docker ps`). A hard-killed
-backup also leaves `ID.partial`, remove it and start the services.
+backup also leaves `ID.partial`, remove it and start the services. A stop or timeout of the nightly
+service while it deletes local backups (owner `backup cleanup`) leaves the lock the same way; that
+step starts no containers, so remove the lock once `ps -p PID` shows the process gone.
 
 `ServiceHealthAlarm` can fire about 30 minutes after a nightly backup that covered minute 0 of an
 hour, for the reason given in [Production deployment](DEPLOY-AWS.md#production-deployment); the
@@ -645,15 +831,16 @@ them with Compose.
 
 ## Upgrades
 
-This release's `upgrade.mjs` accepts source 1.1.0, 1.2.0 or 1.2.1; any other source or a downgrade
-is refused. Run it from the new release directory, as root.
+No earlier release can be upgraded to this one in place. This release requires TLS for SMTP,
+splits the Compose network into three and expects the metadata firewall on the host, and an
+installation of 1.2.2 or earlier was not carried across those changes. `upgrade.mjs` reads both release manifests and then refuses every source, before it reads the configuration or stops anything, with
+`Refusing OLD to NEW: no earlier release can be upgraded to it in place`. Install this release
+fresh, on a stack created from its template. A backup of an earlier release cannot be restored
+into it either: a backup restores only into the release that wrote it.
 
-It upgrades the installation only, not the stack: a host on a v1.1.0 stack keeps that template's
-auto-stop, public address and lack of alarms. Do not install host services on it, because its
-instance role has no `cloudwatch:PutMetricData` or backup bucket access.
-
-From 1.2.0 or 1.2.1 the upgrade changes only the installation and the stack needs no change; host
-services are reinstalled by step 12 below.
+The rest of this section describes how `upgrade.mjs` works for the releases that follow this one;
+each release states which sources it accepts. Run it from the new release directory, as root. It
+upgrades the installation only, not the stack; host services are reinstalled by step 12 below.
 
 Before you start, in order:
 
@@ -699,7 +886,7 @@ The `--compose-file` list must include `compose.alb.yml` or `compose.preview.yml
 `"--compose-file needs compose.alb.yml or compose.preview.yml, which publish the 8088 health port"`),
 because the health wait and host monitor check `http://127.0.0.1:8088` and plain `compose.yml`
 publishes only ports 80 and 443. An installation run with `compose.yml` alone (public HTTPS) cannot
-use `upgrade.mjs` or host services; install 1.2.2 fresh on the production ALB route instead.
+use `upgrade.mjs` or host services; install fresh on the production ALB route instead.
 
 `--skip-backup-check accept-unrecoverable-failure` replaces `--backup` and `--key-file`. With it a
 failed migration cannot be recovered. Do not use it for an installation you need to keep.
@@ -791,6 +978,9 @@ fired. Results stand for repetitive 100-event batches:
 - Limits that apply regardless of host size: 128 KB compressed per request; 10,000 events per
   request batch; 5 MiB decompressed per batch; 2,000 requests per minute per source IP; 2,000,000
   requests per hour per API key. All devices behind one NAT share the source IP limit.
+  Ingest handles at most 128 requests at once, and at most 32 of them from one client address;
+  further requests from that address get 429, which the SDKs retry. A request whose body has not
+  fully arrived 20 seconds after its headers gets a retryable 503 and frees its place.
   [PARITY.md](PARITY.md) has the detail.
 - Backup downtime: on AWS with small data, the backup service took 2m48s, and clients saw 502 for
   2m41s. During the AWS soak, the nightly backup took 3m33s for about 1 GB uploaded, clients saw
@@ -802,11 +992,13 @@ fired. Results stand for repetitive 100-event batches:
   better than real ones, so the measured figure must not be used for sizing. Size from the host's
   own growth, and act on `BackupHeadroomAlarm`. See [Disk growth](#disk-growth).
 - Each consumer batch (one SQS message, one ingest batch of up to 10,000 events) writes one budget
-  claim key `budget_claim:{tenant}:{token}` of about 282 bytes in Redis 7 that lives 7 days. 1 GB
-  holds about 3.8 million claims, which alone fill memory at a weekly average of about 6.3
-  messages/s (about 630 events/s for 100-event batches, the measured condition). The 80 percent
-  `Healthy` threshold is reached at about 5 messages/s (about 500 events/s in 100-event batches).
-  Plan for a weekly average under about 4 messages/s (about 400 events/s in 100-event batches) to
+  claim key `budget_claim:{tenant}:{token}` of about 306 bytes in Redis 7 that lives 7 days (282
+  bytes measured before the claim carried its 16-character owner tag, which adds 24). 1 GB
+  holds about 3.5 million claims, which alone fill memory at a weekly average of about 5.8
+  messages/s (about 580 events/s for 100-event batches, the measured condition). The 80 percent
+  `Healthy` threshold is reached at about 4.6 messages/s (about 460 events/s in 100-event
+  batches). Plan for a weekly average under about 3.7 messages/s (about 370 events/s in 100-event
+  batches) to
   keep headroom for other Redis keys; bursts above that are fine as long as the 7 day average stays
   under it. Read usage in the release directory on the host:
 
@@ -820,6 +1012,13 @@ fired. Results stand for repetitive 100-event batches:
   maxmemory, so `ServiceHealthAlarm` fires before Redis is full (verified against a live container).
   On 1.2.0 a full Redis sends batches to the dead-letter queue within minutes; from 1.2.1 they wait
   in the main queue. See [Redis full](#redis-full).
+- A player erasure writes Redis keys that live up to 30 days: one per erased player and one per
+  session kept for that player, about 232 bytes each, plus about 210 bytes of index per session
+  key. One erase or replay keeps keys for at most the last 1,000 sessions it knows, and one
+  project holds at most 50,000 session keys, about 22 MB. Sessions past either limit get no key;
+  events of the erased player are still dropped, and anonymous events of such a session are
+  deleted when `replay-erasures` next handles that erasure instead of being dropped on arrival.
+  Player keys are not capped: every erase request adds one.
 - Not measured: EBS performance limits, runs longer than the 15h35m AWS soak, a 72 hour soak, many
   concurrent sources, and dashboard queries during load.
 
@@ -837,6 +1036,15 @@ On 1.2.0, the consumer does not pause and batches reach the dead-letter queue wi
 memory only by raising the limit. Deep health does not check Redis and the host monitor is the Redis
 signal, because the ALB target group uses unauthenticated liveness and the host monitor reads Redis
 memory directly, reporting unhealthy at 80 percent earlier than an out-of-memory check would.
+
+Dashboard sign-in, sign-up, verification-resend, password-reset and invitation limits also live in
+Redis. While Redis refuses or does not answer a limiter write, web counts those attempts in its
+own process with the same limits and windows, and logs
+`Auth rate limit store unavailable: counting attempts in this process` once. The counters are
+shared by the whole web process, hold at most 10,000 keys and start again from zero when web
+restarts. Before this release those limits were not applied while Redis was full. If Redis is
+unreachable rather than full, each sign-in attempt also waits for the Redis client's retries
+(about 13 seconds in a local measurement) before it is counted.
 
 Recovery steps:
 
@@ -874,8 +1082,8 @@ Recovery steps:
 
    ```sh
    node compose.mjs --configfile .env -- -f compose.yml -f compose.preview.yml logs consumer
-   aws sqs get-queue-attributes --queue-url YOUR_QUEUE_URL \
-     --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible
+   aws sqs get-queue-attributes --queue-url YOUR_QUEUE_URL --attribute-names \
+     ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed
    ```
 
 4. DLQ redrive from the operator workstation with AWS credentials (the stack outputs give queue URLs,
@@ -890,18 +1098,20 @@ Recovery steps:
    aws sqs start-message-move-task --source-arn DLQ_ARN --destination-arn QUEUE_ARN
    ```
 
-5. Confirm completion: the main queue drains to 0 visible and 0 not visible; if a redrive ran, the
-   move task is COMPLETED and the DLQ shows 0 for ApproximateNumberOfMessages and
-   ApproximateNumberOfMessagesNotVisible; consumer logs show no new OOM errors; the event count has
+5. Confirm completion, whether or not a redrive ran: the main queue and the DLQ both show 0 for
+   ApproximateNumberOfMessages, ApproximateNumberOfMessagesNotVisible and
+   ApproximateNumberOfMessagesDelayed. Read all three of both queues several times over a few
+   minutes after sending stopped: one zero reading does not show an empty queue. If a redrive ran,
+   its move task is COMPLETED. Consumer logs show no new OOM errors; the event count has
    risen; and after the maintenance lock is released, the host monitor reports `MaintenanceActive` 0
    and `Healthy` returns to 1 (`ServiceHealthAlarm` back to OK), because while the lock is held
    `Healthy` is held at 1:
 
    ```sh
-   aws sqs get-queue-attributes --queue-url YOUR_QUEUE_URL \
-     --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible
-   aws sqs get-queue-attributes --queue-url YOUR_DLQ_URL \
-     --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible
+   aws sqs get-queue-attributes --queue-url YOUR_QUEUE_URL --attribute-names \
+     ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed
+   aws sqs get-queue-attributes --queue-url YOUR_DLQ_URL --attribute-names \
+     ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed
    ```
 
    If a redrive ran:
@@ -964,7 +1174,8 @@ the hosted service at https://app.framedash.dev, and an API key from this host i
 MCP server takes only the environment variable. Non-loopback CLI origins require HTTPS, so use
 `https://YOUR_HOSTNAME` through the ALB. Key scopes: create keys on the project API Keys page of
 this host; the generated SDK ingest key does not grant analytics access; `analytics:read` for read
-and aggregate commands and tools; the raw MCP `query` tool also requires `data:admin`. Tested
+and aggregate commands and tools; the raw MCP `query` tool and `framedash query` also require
+`query:read` (the "Read-only + SQL" preset; a `data:admin` key also works but can export and erase). Tested
 versions: CLI 0.2.0 and MCP 0.1.5. Example:
 
 ```sh
@@ -997,8 +1208,11 @@ HTTP 200 from all 17 dashboard pages (page-by-page browser rendering was not rev
 across an auto-stop and start (start recovered in about 90 seconds, the public IP changed, the
 target was healthy, and data, UUID and password hash were identical), and the internet-facing ALB.
 
-The application does not erase S3 versions; only the optional noncurrent-version expiry or an
-operator does. Mailpit was used for email tests on the local loopback route only. The included HTTPS
+The application does not erase S3 versions; a noncurrent version becomes eligible for permanent
+deletion after `NoncurrentVersionRetentionDays` days (30 by default). S3 performs the deletion
+asynchronously and does not guarantee when it completes. If deletion must complete by a fixed
+deadline, list the affected versions, delete them explicitly by version ID, and verify their
+removal. Mailpit was used for email tests on the local loopback route only. The included HTTPS
 Caddy configuration is a deployment reference only; the loopback and ALB routes are the tested
 routes. The template's restricted inbound CIDR does not support public HTTP ACME validation
 without a separately reviewed certificate setup.

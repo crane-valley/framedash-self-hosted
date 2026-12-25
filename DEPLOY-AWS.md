@@ -8,7 +8,8 @@ private S3 and encrypted SQS/DLQ. Supply your own account ID, VPC, public subnet
 availability zone. Before creating a stack, verify your authenticated account against
 `ExpectedAccountId`; that parameter alone does not authenticate the caller. The default opens no
 inbound ports and uses SSM administration. IMDSv2 with hop limit two lets container SDKs use the
-instance role. Leave `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` unset
+instance role, and a host firewall rule limits that to the web, ingest and consumer containers
+(see [Instance role and containers](#instance-role-and-containers)). Leave `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` unset
 when using the instance role. Off AWS, supply your reviewed credentials privately through those
 configuration fields; Compose forwards them to the SDK containers. `configure.mjs --local`
 generates credentials for LocalStack only, and requires a separately configured local emulator.
@@ -30,21 +31,64 @@ refuses to start. A stack update does not rerun user data: a host created from a
 keeps its blocking entry until an operator adds `nofail` to the options of its `/srv/framedash` line
 in `/etc/fstab` and confirms `findmnt --verify` succeeds.
 
-**S3 version retention:** The retained S3 bucket keeps its policy denying insecure transport. By
-default it keeps replaced and deleted object versions indefinitely. Setting
-`NoncurrentVersionRetentionDays` above zero expires them after that many days; on an existing bucket
-this immediately makes older versions eligible for permanent deletion, so back up or inventory any
-versions you need first.
+### Instance role and containers
 
-**Validation:** In the 1.2.0 rehearsal, the CloudFormation template was tested on AWS in a private
-subnet with an internal ALB and NAT egress. The host booted, mounted its data volume, and recovered
-from a stop and start. Booting with a missing data disk was tested on AWS on an earlier 1.2.0
-candidate: the host stayed accessible over SSM with Docker inactive, and reattaching the volume
-recovered all services in 50 s. A 15h35m soak at 200 events/s passed with zero failures (zero failed
-batches after sender retries and nothing lost; the nightly backup returned 502 for about 3m16s while
-the sender retried) and exact counts, and a final restore drill into a separate second stack reached
-full service 7m17s after the second stack completed (stack creation itself took 5m12s). See
-[Validation details](OPERATIONS.md#validation-details).
+The instance role (this stack's queues and bucket, plus SSM instance management) is available from
+the instance metadata service at `169.254.169.254`. User data installs
+`/usr/local/sbin/framedash-imds-firewall` and a `docker.service` drop-in that runs it before Docker
+starts, on first boot and on every later start. The rule drops every packet to that address that
+arrives from a container, except from the `framedash-role` bridge, which `compose.yml` attaches
+to web, ingest and consumer only. The host itself (SSM agent, host monitor, backup upload) is not
+affected. Docker does not start if the rule cannot be applied, and stack creation fails if it is
+missing after Docker started. The template also disables the IPv6 metadata endpoint.
+`AmazonSSMManagedInstanceCore` would allow Parameter Store reads, so the inline policy
+`DenyParameterRead` denies `ssm:GetParameter`, `ssm:GetParameters`, `ssm:GetParametersByPath` and
+`ssm:GetParameterHistory` on all resources. SSM documents, State Manager associations or agents that
+resolve Parameter Store parameters on the instance (for example a CloudWatch agent configured from
+Parameter Store) do not work unless the operator removes `DenyParameterRead`, which lets web, ingest
+and consumer read Parameter Store parameters in that account and Region again.
+
+Check on the host:
+
+```sh
+iptables -w -t raw -S PREROUTING
+iptables -w -t raw -S FRAMEDASH-IMDS
+```
+
+The first lists `-A PREROUTING -d 169.254.169.254/32 -j FRAMEDASH-IMDS` as the first rule of that
+chain; the second lists `-A FRAMEDASH-IMDS -i framedash-role -j RETURN` and then
+`-A FRAMEDASH-IMDS -j DROP`. If either check fails, rerun `/usr/local/sbin/framedash-imds-firewall`
+before relying on this isolation.
+
+Install this release on a new stack created from this template. Updating a stack created from an
+earlier template is unsupported, and a host created from one has no such rule, so every container on
+it can obtain the instance role. Do not run this release's `install-host-services.mjs` on a host that
+runs an earlier release: it installs the same rule, that release has no `framedash-role` bridge, and
+its web, ingest and consumer would lose the instance role and with it SQS and S3.
+
+**S3 version retention:** The retained S3 bucket keeps its policy denying insecure transport. It is
+versioned, and under its lifecycle rule a replaced or deleted object version becomes eligible for
+permanent deletion `NoncurrentVersionRetentionDays` days after it stopped being current. S3 performs
+the deletion asynchronously and does not guarantee when it completes. The default is 30 and the
+range is 1 to 9999; no value keeps versions indefinitely, because an upload that the application
+deleted (a map image, or the uploads of a deleted workspace) stays readable as a noncurrent version
+until that rule removes it. Set the number of days your own retention and erasure commitments allow.
+Before that period ends an operator can restore a deleted upload whose version still exists. If
+deletion must complete by a fixed deadline, list the affected versions, delete them explicitly by
+version ID, and verify their removal.
+
+**Validation:** These results are from the 1.2.0 template, which differs from this release's
+template. In the 1.2.0 rehearsal, the CloudFormation template was tested on AWS in a private subnet
+with an internal ALB and NAT egress. The host booted, mounted its data volume, and recovered from a
+stop and start. Booting with a missing data disk was tested on AWS on an earlier 1.2.0 candidate:
+the host stayed accessible over SSM with Docker inactive, and reattaching the volume recovered all
+services in 50 s. A 15h35m soak at 200 events/s passed with zero failures (zero failed batches after
+sender retries and nothing lost; the nightly backup returned 502 for about 3m16s while the sender
+retried) and exact counts, and a final restore drill into a separate second stack reached full
+service 7m17s after the second stack completed (stack creation itself took 5m12s). The validation
+results of 2.0.0, local and on AWS, are in the
+[release notes of v2.0.0](https://github.com/crane-valley/framedash-self-hosted/releases/tag/v2.0.0).
+See [Validation details](OPERATIONS.md#validation-details).
 
 The template needs `CAPABILITY_IAM`. Create a parameters file named `stack-params.json`:
 
@@ -147,10 +191,11 @@ The rehearsal used t3.xlarge.
 
 ### Scope
 
-Production is one always-on host on a stack created from the 1.2.0, 1.2.1 or 1.2.2 template (all
-three are identical).
-Updating a v1.1.0 stack is unsupported: user data does not rerun, and the SSM latest AMI re-resolves
-on update and can replace the host.
+Production is one always-on host on a stack created from this release's template. The template
+of 1.2.2 and earlier differs: it has no metadata firewall in user data and it keeps replaced and
+deleted object versions indefinitely. Updating a stack created from an earlier template is
+unsupported: user data does not rerun, and on a v1.1.0 stack the SSM latest AMI re-resolves on
+update and can replace the host.
 
 ### Prerequisites
 
@@ -273,7 +318,9 @@ minutes after their last success, and `ServiceHealthAlarm` then fires until the 
 succeeds (up to about 30 minutes). See [Alarm response](OPERATIONS.md#alarm-response) in
 OPERATIONS.md.
 
-It installs `framedash-monitor.timer` (every minute) and `framedash-backup.timer`. Check:
+It installs `framedash-monitor.timer` (every minute) and `framedash-backup.timer`, and it writes
+and applies the metadata firewall of [Instance role and containers](#instance-role-and-containers)
+again, which `--uninstall` leaves in place. Check:
 
 ```sh
 systemctl list-timers 'framedash-*'
@@ -553,8 +600,11 @@ Generate `.env` with `--trusted-proxy-cidrs` using the standard non-test configu
 `smtps://SMTP_USERNAME:SMTP_PASSWORD@email-smtp.YOUR_AWS_REGION.amazonaws.com:465`, and the username
 and password must be percent-encoded, because SES SMTP passwords can contain reserved characters.
 SES SMTP credentials are not the IAM access key secret; they are derived from it or created in the
-SES console. SMTP credentials passed as arguments can enter shell history, so use a credential-free
-temporary URL during generation, then edit `SMTP_URL` in the private configuration file:
+SES console. `configure.mjs` accepts `smtps://HOST:465`, or `smtp://HOST:587`, which requires
+STARTTLS, and refuses any other URL parameter; see `OPERATIONS.md` for a relay that is plaintext
+on purpose. SMTP credentials passed as arguments can enter shell history, so use a
+credential-free temporary URL of the same form during generation, then edit `SMTP_URL` in the
+private configuration file:
 
 ```sh
 node configure.mjs --region YOUR_AWS_REGION --domain YOUR_HOSTNAME \
@@ -579,7 +629,7 @@ Point the SDK at `https://<host>/v1/events`.
 In ALB mode, `compose.alb.yml` maps port 8088 on the host, restricted to the ALB security group.
 When the peer address is inside `TRUSTED_PROXY_CIDRS`, Caddy takes exactly the last
 `X-Forwarded-For` entry (appended by the ALB) as client address; otherwise it uses the peer
-address. It overwrites `X-Forwarded-For` and `X-Real-IP`, sets `X-Forwarded-Host` to the host, sets
+address. When the header arrives as several lines, that is the last entry of the last line. It overwrites `X-Forwarded-For` and `X-Real-IP`, sets `X-Forwarded-Host` to the host, sets
 `X-Forwarded-Proto https`, and strips `CF-Connecting-IP`. A local container probe confirmed spoofed
 headers are replaced, and on real AWS the client IP recorded in the audit log was the real client
 even with spoofed headers. If `TRUSTED_PROXY_CIDRS` omits an ALB subnet, requests through that

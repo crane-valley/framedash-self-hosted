@@ -1,6 +1,6 @@
 # Hosted and self-hosted parity
 
-This document compares hosted Framedash with self-hosted v1.2.2. Rows reflect code review plus
+This document compares hosted Framedash with self-hosted v2.0.0. Rows reflect code review plus
 the checks in the release notes, not exhaustive testing.
 
 ## Ingestion
@@ -35,6 +35,7 @@ the checks in the release notes, not exhaustive testing.
 | Workspace creation | Self-service | Replaced | One bootstrap workspace |
 | Bot protection on sign-up (Turnstile) | Available | Not available | Unnecessary because sign-up is invite-only. |
 | Sign-in with Google/GitHub/Microsoft | Available | Not available | By default; Compose passes no provider credentials, and invite-only blocks new OAuth identities. Password sign-in works. |
+| Sign-in and password-reset rate limits during a transient limit-store failure | Requests allowed | Replaced | Web counts attempts in its own process with the same limits. |
 
 ## Billing and plans
 
@@ -49,7 +50,7 @@ the checks in the release notes, not exhaustive testing.
 | --- | --- | --- | --- |
 | Storage | R2 | Replaced | Your S3 |
 | Queues | Cloudflare Queues | Replaced | Your SQS |
-| Email | Resend | Replaced | Your SMTP |
+| Email | Resend | Replaced | Your SMTP: `smtps://`, or `smtp://`, which requires STARTTLS; see `OPERATIONS.md`. |
 | Database and cache | Managed | Replaced | PostgreSQL, ClickHouse and Redis on the host |
 
 ## Telemetry and monitoring
@@ -102,5 +103,9 @@ the checks in the release notes, not exhaustive testing.
   rolls them back (it attempts a rollback for decodable messages). This matters only with a monthly cap.
 - External monitoring is off unless the stack sets `AlarmTopicArn` and host services are installed;
   see the alarm response section of `OPERATIONS.md`. Otherwise monitor `/api/health` and the
-  authenticated `/api/health/cron` (reports only scheduled crons) yourself.
+  authenticated `/api/health/cron` (reports only scheduled crons; send `HEALTH_PROBE_SECRET`, not
+  `CRON_SECRET`) yourself.
 - S3 object versions are not erased by the application.
+- Cron routes answer 404 through the proxy; callers inside the host that reach web directly and hold `CRON_SECRET` (the scheduler, `backup.mjs`) run them.
+- The proxy listens on IPv4 only; IPv6 clients need a load balancer that forwards the client address.
+- On AWS, only the web, ingest and consumer containers can obtain the instance role, and the data stores have no route off the host; see `OPERATIONS.md`.

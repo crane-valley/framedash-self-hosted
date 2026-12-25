@@ -27,15 +27,22 @@ x-pipeline-env: &pipeline-env
   ERASURE_SUPPRESSION_HASH_SECRET: ${ERASURE_SUPPRESSION_HASH_SECRET:?Run configure.mjs}
   PLAYER_ERASURE_ENCRYPTION_KEY: ${PLAYER_ERASURE_ENCRYPTION_KEY:?Run configure.mjs}
 
+# Every service drops all capabilities. Docker's default set includes NET_RAW, with which a
+# container can answer ARP for another's address on the bridge, such as the proxy's, which ingest
+# trusts. The stores keep what their entrypoints need to hand the data directory to their own
+# user and what backup.mjs needs to archive and restore it as root.
+x-store-capabilities: &store-capabilities [ CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID ]
+
 x-logging: &logging
   driver: json-file
   options: { max-size: 10m, max-file: "3" }
 
 x-runtime: &runtime
-  image: framedash-self-hosted-runtime:1.2.2
+  image: framedash-self-hosted-runtime:2.0.0
   restart: unless-stopped
   stop_grace_period: 3m
   networks: [ backend ]
+  cap_drop: [ ALL ]
   logging: *logging
   pull_policy: never
 
@@ -50,7 +57,9 @@ services:
     image: caddy@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
     logging: *logging
     restart: unless-stopped
-    ports: [ "80:80", "443:443" ]
+    # IPv4 only on purpose: Docker forwards an IPv6 client through its userland proxy, so every
+    # IPv6 client would reach the proxy from the bridge gateway address and share one rate limit.
+    ports: [ "0.0.0.0:80:80", "0.0.0.0:443:443" ]
     environment:
       DOMAIN: ${DOMAIN:?Set DOMAIN}
     volumes:
@@ -60,17 +69,24 @@ services:
     networks:
       backend:
         ipv4_address: 172.28.31.10
+      edge: {}
     depends_on: [ web, ingest ]
+    cap_drop: [ ALL ]
+    # The Caddy binary carries this as a file capability and does not start without it.
+    cap_add: [ NET_BIND_SERVICE ]
     mem_limit: 256m
 
   web:
-    image: framedash-self-hosted-web:1.2.2
+    image: framedash-self-hosted-web:2.0.0
     logging: *logging
     restart: unless-stopped
     environment:
       <<: *pipeline-env
       AUTH_SECRET: ${AUTH_SECRET:?Run configure.mjs}
       CRON_SECRET: ${CRON_SECRET:?Run configure.mjs}
+      # What the host monitor sends through the proxy: it opens the health routes only, so the
+      # proxy never carries a value that can run a cron (ADR 0043, 0047).
+      HEALTH_PROBE_SECRET: ${HEALTH_PROBE_SECRET:?Run configure.mjs}
       FRAMEDASH_SELF_HOSTED: "true"
       S3_ENDPOINT:
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
@@ -90,7 +106,8 @@ services:
       SELF_HOSTED_PRIVACY_CONTACT: ${SELF_HOSTED_PRIVACY_CONTACT:-}
       SELF_HOSTED_RAW_RETENTION_DAYS: ${SELF_HOSTED_RAW_RETENTION_DAYS:-}
       PLATFORM_ADMIN_EMAILS: ${ADMIN_EMAIL:?Set ADMIN_EMAIL}
-    networks: [ backend ]
+    networks: [ backend, role ]
+    cap_drop: [ ALL ]
     healthcheck:
       <<: *node-health
       test:
@@ -111,6 +128,7 @@ services:
 
   ingest:
     <<: *runtime
+    networks: [ backend, role ]
     command: [ node, apps/self-hosted/dist/ingest.js ]
     environment:
       <<: *pipeline-env
@@ -139,6 +157,7 @@ services:
 
   consumer:
     <<: *runtime
+    networks: [ backend, role ]
     command: [ node, apps/self-hosted/dist/consumer.js ]
     environment:
       <<: *pipeline-env
@@ -198,7 +217,7 @@ services:
     mem_limit: 256m
 
   postgres:
-    image: postgres@sha256:97ff59a4e30e08d1c11bdcd9455e7832368c0572b576c9092cde2df4ae5552a3
+    image: postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     logging: *logging
     restart: unless-stopped
     environment:
@@ -208,6 +227,8 @@ services:
     volumes:
       - ${DATA_DIR}/postgres:/var/lib/postgresql/data
     networks: [ backend ]
+    cap_drop: [ ALL ]
+    cap_add: *store-capabilities
     healthcheck:
       # TCP on purpose: the image's temporary init server answers on the Unix socket, then restarts
       # and drops a migration that started against it.
@@ -218,49 +239,59 @@ services:
     mem_limit: 1g
 
   clickhouse:
-    image: clickhouse/clickhouse-server@sha256:f5443f9ffa48f0154cdd50cab39fed732201762574a27f04f1f564bbba81832d
+    image: clickhouse/clickhouse-server@sha256:fc7552f46e4372269d0869b67717a077e7186a7b14719d302f97efac39a3c1f5
     logging: *logging
     restart: unless-stopped
     environment:
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
       CLICKHOUSE_READONLY_PASSWORD_SHA256: ${CLICKHOUSE_READONLY_PASSWORD_SHA256:?Run configure.mjs}
-      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     volumes:
       - ${DATA_DIR}/clickhouse:/var/lib/clickhouse
       - ./clickhouse/system-logs.xml:/etc/clickhouse-server/config.d/system-logs.xml:ro
       - ./clickhouse/server-tuning.xml:/etc/clickhouse-server/config.d/server-tuning.xml:ro
       - ./clickhouse/profile.xml:/etc/clickhouse-server/users.d/profile.xml:ro
     networks: [ backend ]
+    cap_drop: [ ALL ]
+    cap_add: *store-capabilities
     healthcheck:
-      test:
-        [
-          CMD-SHELL,
-          "clickhouse-client --password \"$$CLICKHOUSE_PASSWORD\" --query
-            'SELECT 1'"
-        ]
+      # The client reads CLICKHOUSE_PASSWORD from the environment; --password would show it in the
+      # process list while each check starts.
+      test: [ CMD, clickhouse-client, --query, SELECT 1 ]
       interval: 5s
       timeout: 5s
       retries: 30
     mem_limit: 3g
 
   redis:
-    image: redis@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     logging: *logging
     restart: unless-stopped
     # Each consumer batch keeps a 7 day budget claim of about 280 B, so 1 GB lasts a week at about
-    # 6 messages per second; noeviction fails closed instead of dropping rate limits or claims.
+    # 6 messages per second. noeviction keeps claims and rate-limit counters instead of evicting
+    # them; once full it refuses writes, so the consumer pauses, ingest rate limits fail open and
+    # web counts sign-in, sign-up and password-reset attempts in its own process (ADR 0019, 0047).
+    # Through the image entrypoint, which hands /data to the redis user and drops root; a bare
+    # `sh -c redis-server` would run Redis as root. The password goes through a file only the
+    # redis user reads: as an argument it would show in the process list for as long as the
+    # entrypoint scans /data. The file is on a tmpfs, so it is in memory only and neither stays in
+    # the stopped container nor leaves with an export of its filesystem.
     command:
-      [
-        sh,
-        -c,
-        'exec redis-server --appendonly yes --maxmemory 1gb --maxmemory-policy
-          noeviction --requirepass "$$REDIS_PASSWORD"'
-      ]
+      - sh
+      - -c
+      - >-
+        umask 077 && printf 'requirepass %s\n' "$$REDIS_PASSWORD" >
+        /run/redis-auth/redis.conf && chown -R redis /run/redis-auth && exec
+        docker-entrypoint.sh redis-server /run/redis-auth/redis.conf
+        --appendonly yes --maxmemory 1gb --maxmemory-policy noeviction
+    tmpfs:
+      - /run/redis-auth:mode=0700,size=64k
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Run configure.mjs}
     volumes:
       - ${DATA_DIR}/redis:/data
     networks: [ backend ]
+    cap_drop: [ ALL ]
+    cap_add: *store-capabilities
     healthcheck:
       test: [ CMD-SHELL, 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping' ]
       interval: 5s
@@ -277,16 +308,23 @@ services:
       SRH_TOKEN: ${REDIS_REST_TOKEN}
       SRH_CONNECTION_STRING: redis://:${REDIS_PASSWORD}@redis:6379
     networks: [ backend ]
+    cap_drop: [ ALL ]
     depends_on:
       redis:
         condition: service_healthy
     healthcheck:
+      # printf is a shell builtin, so the token reaches nc through a pipe and is never a process
+      # argument. sleep keeps the sending side open: the server drops a request whose sender closed.
+      # The reader ends both by signals the shell does not report; nc prints on its own, hence 2>.
       test:
         [
           CMD-SHELL,
-          "wget -q -O /dev/null --header \"Authorization: Bearer $$SRH_TOKEN\"
-            --header \"Content-Type: application/json\" --post-data '[\"PING\"]'
-            http://127.0.0.1:80/"
+          '{ printf ''POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization:
+            Bearer %s\r\nContent-Type: application/json\r\nContent-Length:
+            8\r\nConnection: close\r\n\r\n["PING"]'' "$$SRH_TOKEN"; exec sleep
+            4; } | nc 127.0.0.1 80 2>/dev/null | { IFS= read -r -t 4 status;
+            pkill -PIPE -P $$$$ -x sleep; pkill -INT -P $$$$ -x nc; case
+            "$$status" in "HTTP/1."[01]" 200 "*) exit 0;; esac; exit 1; }'
         ]
       interval: 30s
       timeout: 5s
@@ -294,8 +332,16 @@ services:
     mem_limit: 256m
 
 networks:
+  # No route off the host: only the proxy (edge) and the services that use AWS (role) get one.
   backend:
+    internal: true
     ipam:
       config:
         - subnet: 172.28.31.0/24
           ip_range: 172.28.31.128/25
+  edge: {}
+  # The host firewall lets only this bridge reach the EC2 instance metadata service, so the
+  # instance role is out of reach of every container that is not attached here (ADR 0047).
+  role:
+    driver_opts:
+      com.docker.network.bridge.name: framedash-role
